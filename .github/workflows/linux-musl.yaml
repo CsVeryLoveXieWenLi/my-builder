@@ -1,0 +1,490 @@
+name: linux-musl
+
+on:
+  push:
+    branches:
+      - master
+      - main
+  workflow_dispatch:
+    inputs:
+      source_url:
+        description: '源码压缩包 URL（.tar.gz/.zip；留空则使用当前仓库；单层顶层目录会自动剥掉）'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-musl-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: linux/x86_64 (clang + musl, static)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: 写入构建脚本
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/ci"
+          cat > "$RUNNER_TEMP/ci/build.sh" <<'BUILD_SCRIPT'
+          #!/usr/bin/env bash
+          # s.y.q-rwc: linux/x86_64, clang + musl, fully static binary.
+          set -Eeuo pipefail
+
+          LIBRESSL_VERSION=4.4.1
+          ZLIB_NG_VERSION=2.3.3
+          NCNN_VERSION=20261020
+          OPENCV_VERSION=4.14.0
+          CORASIO_VERSION=v0.1.0
+          ROBIN_MAP_VERSION=v1.4.1
+
+          SRC=/src
+          OUT=/out
+          DEPS=/opt/deps
+          PREFIX=/opt/prefix
+          JOBS=$(nproc 2>/dev/null || echo 4)
+
+          SOURCE_URL=${SOURCE_URL:-}
+          SOURCE_TOKEN=${SOURCE_TOKEN:-}
+          GITHUB_REPOSITORY=${GITHUB_REPOSITORY:-}
+          GITHUB_SHA=${GITHUB_SHA:-}
+          HOST_UID=${HOST_UID:-}
+          HOST_GID=${HOST_GID:-}
+
+          log() { printf '\n==> %s\n' "$*"; }
+          die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+          log "安装构建依赖 (Alpine/musl)"
+          apk add --no-cache \
+            bash clang20 binutils cmake make nasm \
+            musl-dev linux-headers libstdc++-dev \
+            pkgconf python3 \
+            curl ca-certificates tar libarchive-tools \
+            coreutils >/dev/null
+
+          export CC=clang
+          export CXX=clang++
+          export CFLAGS="-O2 -fPIC"
+          export CXXFLAGS="-O2 -fPIC"
+          umask 022
+          export LC_ALL=C
+
+          # 解压时若压缩包只有一个顶层目录，则剥掉它，让内容直接落在目标根目录。
+          extract_flat() {
+            local archive=$1
+            local dest=$2
+            local tops
+            tops=$(bsdtar -tf "$archive" | sed 's#^\./##' | awk -F/ 'NF {print $1}' | sort -u | wc -l)
+            if [ "$tops" -eq 1 ]; then
+              bsdtar -xf "$archive" -C "$dest" --strip-components=1
+            else
+              bsdtar -xf "$archive" -C "$dest"
+            fi
+          }
+
+          fetch_flat() {
+            local url=$1
+            local dest=$2
+            local tmp
+            tmp=$(mktemp)
+            log "下载 $url"
+            curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
+              --retry 5 --retry-delay 3 --retry-all-errors "$url" -o "$tmp"
+            rm -rf "$dest"
+            mkdir -p "$dest"
+            extract_flat "$tmp" "$dest"
+            rm -f "$tmp"
+          }
+
+          log "获取源码"
+          rm -rf "$SRC" "$OUT/dist"
+          mkdir -p "$SRC" "$OUT/dist"
+
+          SRC_ARCHIVE=/tmp/source-archive
+          if [ -n "$SOURCE_URL" ]; then
+            case "$SOURCE_URL" in
+              https://*) ;;
+              *) die "source_url 必须是 https:// 开头的地址" ;;
+            esac
+            SRC_URL=$SOURCE_URL
+            SRC_LABEL=custom-url
+            log "下载源码（自定义 URL）"
+            curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
+              --retry 5 --retry-delay 3 --retry-all-errors \
+              "$SRC_URL" -o "$SRC_ARCHIVE"
+          else
+            [ -n "$GITHUB_REPOSITORY" ] || die "缺少 GITHUB_REPOSITORY"
+            [ -n "$GITHUB_SHA" ] || die "缺少 GITHUB_SHA"
+            [ -n "$SOURCE_TOKEN" ] || die "缺少 SOURCE_TOKEN"
+            SRC_URL="https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"
+            SRC_LABEL=$GITHUB_REPOSITORY@$GITHUB_SHA
+            log "下载源码 $SRC_LABEL"
+            curl -fsSL --proto '=https' --proto-redir '=https' --location-trusted --tlsv1.2 \
+              --retry 5 --retry-delay 3 --retry-all-errors \
+              -H "Authorization: Bearer $SOURCE_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "$SRC_URL" -o "$SRC_ARCHIVE"
+          fi
+
+          extract_flat "$SRC_ARCHIVE" "$SRC"
+          rm -f "$SRC_ARCHIVE"
+          [ -f "$SRC/xmake.lua" ] || die "源码根目录没有 xmake.lua：压缩包可能多套了一层目录"
+          [ -d "$SRC/src" ] || die "源码根目录缺少 src/"
+          [ -d "$SRC/include" ] || die "源码根目录缺少 include/"
+
+          log "下载第三方库"
+          fetch_flat "https://github.com/libressl/portable/releases/download/v$LIBRESSL_VERSION/libressl-$LIBRESSL_VERSION.tar.gz" "$DEPS/libressl"
+          fetch_flat "https://github.com/zlib-ng/zlib-ng/archive/refs/tags/$ZLIB_NG_VERSION.tar.gz" "$DEPS/zlib-ng"
+          fetch_flat "https://github.com/Tencent/ncnn/archive/refs/tags/$NCNN_VERSION.tar.gz" "$DEPS/ncnn"
+          fetch_flat "https://github.com/opencv/opencv/archive/refs/tags/$OPENCV_VERSION.tar.gz" "$DEPS/opencv"
+          fetch_flat "https://github.com/CsVeryLoveXieWenLi/corasio/archive/refs/tags/$CORASIO_VERSION.tar.gz" "$DEPS/corasio"
+          fetch_flat "https://github.com/Tessil/robin-map/archive/refs/tags/$ROBIN_MAP_VERSION.tar.gz" "$DEPS/robin-map"
+
+          # 依赖统一只构建静态库本体：测试、命令行工具、示例全部关闭。
+          log "构建 zlib-ng $ZLIB_NG_VERSION"
+          cmake -S "$DEPS/zlib-ng" -B "$DEPS/zlib-ng/build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_INSTALL_PREFIX="$PREFIX/zlib-ng" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DZLIB_COMPAT=OFF \
+            -DWITH_GZFILEOP=OFF \
+            -DWITH_NATIVE_INSTRUCTIONS=OFF \
+            -DBUILD_TESTING=OFF \
+            -DINSTALL_UTILS=OFF
+          cmake --build "$DEPS/zlib-ng/build" --parallel "$JOBS"
+          cmake --install "$DEPS/zlib-ng/build"
+
+          log "构建 LibreSSL $LIBRESSL_VERSION"
+          cmake -S "$DEPS/libressl" -B "$DEPS/libressl/build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_INSTALL_PREFIX="$PREFIX/libressl" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DLIBRESSL_APPS=OFF \
+            -DLIBRESSL_TESTS=OFF \
+            -DENABLE_EXTRATESTS=OFF \
+            -DENABLE_NC=OFF \
+            -DENABLE_ASM=ON
+          cmake --build "$DEPS/libressl/build" --parallel "$JOBS"
+          cmake --install "$DEPS/libressl/build"
+
+          log "构建 ncnn $NCNN_VERSION"
+          cmake -S "$DEPS/ncnn" -B "$DEPS/ncnn/build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_CXX_STANDARD=17 \
+            -DCMAKE_INSTALL_PREFIX="$PREFIX/ncnn" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DNCNN_SHARED_LIB=OFF \
+            -DNCNN_VULKAN=OFF \
+            -DNCNN_OPENMP=OFF \
+            -DNCNN_SIMPLEOMP=OFF \
+            -DNCNN_BUILD_TOOLS=OFF \
+            -DNCNN_BUILD_EXAMPLES=OFF \
+            -DNCNN_BUILD_BENCHMARK=OFF \
+            -DNCNN_BUILD_TESTS=OFF \
+            -DNCNN_PYTHON=OFF \
+            -DNCNN_INSTALL_SDK=ON \
+            -DNCNN_PIXEL=ON \
+            -DNCNN_PIXEL_ROTATE=OFF \
+            -DNCNN_PIXEL_AFFINE=OFF \
+            -DNCNN_PIXEL_DRAWING=OFF \
+            -DNCNN_C_API=OFF \
+            -DNCNN_PLATFORM_API=OFF \
+            -DNCNN_VALIDATION=OFF \
+            -DNCNN_BENCHMARK=OFF \
+            -DNCNN_INT8=ON \
+            -DNCNN_BF16=ON \
+            -DNCNN_STRING=ON \
+            -DNCNN_STDIO=ON
+          cmake --build "$DEPS/ncnn/build" --parallel "$JOBS"
+          cmake --install "$DEPS/ncnn/build"
+
+          # 极简 OpenCV：只构建 core / imgproc / imgcodecs，其余模块由 BUILD_LIST 裁掉。
+          # 下面只保留会影响这三个模块的开关；参考配置里大量 BUILD_opencv_* 在 BUILD_LIST 下无效。
+          log "构建 OpenCV $OPENCV_VERSION (core/imgproc/imgcodecs)"
+          cmake -S "$DEPS/opencv" -B "$DEPS/opencv/build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_INSTALL_PREFIX="$PREFIX/opencv" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DBUILD_LIST=core,imgproc,imgcodecs \
+            -DBUILD_TESTS=OFF \
+            -DBUILD_PERF_TESTS=OFF \
+            -DBUILD_EXAMPLES=OFF \
+            -DBUILD_DOCS=OFF \
+            -DBUILD_opencv_apps=OFF \
+            -DBUILD_JAVA=OFF \
+            -DBUILD_PACKAGE=OFF \
+            -DINSTALL_TESTS=OFF \
+            -DINSTALL_C_EXAMPLES=OFF \
+            -DINSTALL_PYTHON_EXAMPLES=OFF \
+            -DOPENCV_FORCE_3RDPARTY_BUILD=ON \
+            -DOPENCV_ENABLE_NONFREE=OFF \
+            -DOPENCV_GENERATE_PKGCONFIG=OFF \
+            -DCV_TRACE=OFF \
+            -DWITH_IPP=OFF \
+            -DWITH_ITT=OFF \
+            -DWITH_OPENCL=OFF \
+            -DWITH_TBB=OFF \
+            -DWITH_OPENMP=OFF \
+            -DWITH_HPX=OFF \
+            -DWITH_LAPACK=OFF \
+            -DWITH_EIGEN=OFF \
+            -DWITH_PTHREADS_PF=ON \
+            -DWITH_CUDA=OFF \
+            -DWITH_CUFFT=OFF \
+            -DWITH_JPEG=ON \
+            -DBUILD_JPEG=ON \
+            -DWITH_OPENJPEG=ON \
+            -DBUILD_OPENJPEG=ON \
+            -DWITH_WEBP=ON \
+            -DBUILD_WEBP=ON \
+            -DWITH_PNG=OFF \
+            -DWITH_SPNG=ON \
+            -DBUILD_SPNG=ON \
+            -DWITH_TIFF=OFF \
+            -DWITH_OPENEXR=OFF \
+            -DWITH_JASPER=OFF \
+            -DWITH_JPEGXL=OFF \
+            -DWITH_AVIF=OFF \
+            -DBUILD_ZLIB=ON \
+            -DWITH_IMGCODEC_HDR=OFF \
+            -DWITH_IMGCODEC_PFM=OFF \
+            -DWITH_IMGCODEC_PXM=OFF \
+            -DWITH_IMGCODEC_GIF=OFF \
+            -DWITH_IMGCODEC_SUNRASTER=OFF
+          cmake --build "$DEPS/opencv/build" --parallel "$JOBS"
+          cmake --install "$DEPS/opencv/build"
+
+          log "构建 corasio $CORASIO_VERSION / llhttp"
+          CORASIO=$DEPS/corasio
+          mkdir -p "$CORASIO/obj" "$PREFIX/corasio/lib" "$PREFIX/corasio/include"
+
+          i=0
+          while IFS= read -r -d '' src; do
+            i=$((i + 1))
+            clang++ -std=c++20 -O2 -fPIC -pthread -DASIO_NO_DEPRECATED \
+              -I"$CORASIO/include" \
+              -I"$CORASIO/external/asio-1.38.2/include" \
+              -I"$CORASIO/external/llhttp-9.4.3/include" \
+              -I"$PREFIX/libressl/include" \
+              -c "$src" -o "$CORASIO/obj/corasio-$i.o"
+          done < <(find "$CORASIO/src" -name '*.cpp' -type f -print0)
+          [ "$i" -gt 0 ] || die "corasio 没有找到源文件"
+          ar rcs "$PREFIX/corasio/lib/libcorasio.a" "$CORASIO/obj/"corasio-*.o
+
+          i=0
+          for src in "$CORASIO/external/llhttp-9.4.3/src/"*.c; do
+            i=$((i + 1))
+            clang -std=c99 -O2 -fPIC -c "$src" -o "$CORASIO/obj/llhttp-$i.o"
+          done
+          [ "$i" -gt 0 ] || die "llhttp 没有找到源文件"
+          ar rcs "$PREFIX/corasio/lib/libllhttp.a" "$CORASIO/obj/"llhttp-*.o
+
+          cp -a "$CORASIO/include/." "$PREFIX/corasio/include/"
+          cp -a "$CORASIO/external/asio-1.38.2/include/." "$PREFIX/corasio/include/"
+          cp "$CORASIO/external/llhttp-9.4.3/include/llhttp.h" "$PREFIX/corasio/include/"
+
+          log "安装 robin-map $ROBIN_MAP_VERSION"
+          mkdir -p "$PREFIX/robin-map/include"
+          cp -a "$DEPS/robin-map/include/tsl" "$PREFIX/robin-map/include/"
+
+          log "构建 yyjson"
+          mkdir -p "$PREFIX/yyjson/lib"
+          clang -std=c11 -O2 -fPIC -I"$SRC/external/yyjson-0.13.0/include" \
+            -c "$SRC/external/yyjson-0.13.0/src/yyjson.c" -o "$PREFIX/yyjson/yyjson.o"
+          ar rcs "$PREFIX/yyjson/lib/libyyjson.a" "$PREFIX/yyjson/yyjson.o"
+
+          log "检查第三方库产物"
+          for lib in \
+            "$PREFIX/zlib-ng/lib/libz.a" \
+            "$PREFIX/libressl/lib/libssl.a" \
+            "$PREFIX/libressl/lib/libtls.a" \
+            "$PREFIX/libressl/lib/libcrypto.a" \
+            "$PREFIX/ncnn/lib/libncnn.a" \
+            "$PREFIX/opencv/lib/libopencv_core.a" \
+            "$PREFIX/opencv/lib/libopencv_imgproc.a" \
+            "$PREFIX/opencv/lib/libopencv_imgcodecs.a" \
+            "$PREFIX/opencv/lib/libjpeg-turbo.a" \
+            "$PREFIX/opencv/lib/libopenjp2.a" \
+            "$PREFIX/opencv/lib/libspng.a" \
+            "$PREFIX/opencv/lib/libwebp.a" \
+            "$PREFIX/opencv/lib/libzlib.a" \
+            "$PREFIX/corasio/lib/libcorasio.a" \
+            "$PREFIX/corasio/lib/libllhttp.a" \
+            "$PREFIX/yyjson/lib/libyyjson.a"
+          do
+            [ -f "$lib" ] || die "缺少静态库: $lib"
+          done
+
+          log "编译 s.y.q-rwc"
+          APP_SRCS=()
+          while IFS= read -r -d '' src; do
+            APP_SRCS+=("$src")
+          done < <(find "$SRC/src" -name '*.cpp' -type f -print0)
+          [ "${#APP_SRCS[@]}" -gt 0 ] || die "没有找到源文件"
+
+          clang++ -std=c++20 -O3 -DNDEBUG -msse4.2 -fPIC -pthread \
+            -fvisibility=hidden -DASIO_NO_DEPRECATED \
+            -I"$SRC/include" \
+            -I"$SRC/src" \
+            -I"$SRC/external/yyjson-0.13.0/include" \
+            -I"$SRC/external/yyson/include" \
+            -I"$PREFIX/corasio/include" \
+            -I"$PREFIX/libressl/include" \
+            -I"$PREFIX/zlib-ng/include" \
+            -I"$PREFIX/opencv/include/opencv4" \
+            -I"$PREFIX/ncnn/include" \
+            -I"$PREFIX/robin-map/include" \
+            "${APP_SRCS[@]}" \
+            -o "$OUT/dist/s.y.q-rwc" \
+            -static -no-pie -s \
+            -L"$PREFIX/opencv/lib" \
+            -L"$PREFIX/ncnn/lib" \
+            -L"$PREFIX/corasio/lib" \
+            -L"$PREFIX/libressl/lib" \
+            -L"$PREFIX/zlib-ng/lib" \
+            -L"$PREFIX/yyjson/lib" \
+            -Wl,--start-group \
+              -lopencv_imgcodecs \
+              -lopencv_imgproc \
+              -lopencv_core \
+              -ljpeg-turbo \
+              -lopenjp2 \
+              -lspng \
+              -lwebp \
+              -lzlib \
+              -lncnn \
+              -lcorasio \
+              -lllhttp \
+              -lssl \
+              -ltls \
+              -lcrypto \
+              -lz \
+              -lyyjson \
+            -Wl,--end-group \
+            -lpthread -lm -ldl -lrt
+
+          log "冒烟测试（运行 3 秒；超时退出码 124/137 视为启动成功）"
+          cd "$OUT/dist"
+          set +e
+          timeout -k 1s 3s ./s.y.q-rwc 127.0.0.1 18080 >/tmp/smoke.log 2>&1
+          rc=$?
+          set -e
+          if [ "$rc" -ne 124 ] && [ "$rc" -ne 137 ]; then
+            cat /tmp/smoke.log
+            die "程序启动失败 (exit=$rc)"
+          fi
+
+          log "打包（解压后直接在根目录，没有顶层文件夹）"
+          [ -d "$SRC/assets/resource" ] || die "缺少 assets/resource"
+          cp -a "$SRC/assets/resource" "$OUT/dist/resource"
+
+          cat > "$OUT/dist/run.sh" <<'RUN_SH'
+          #!/bin/sh
+          set -eu
+          cd "$(dirname "$0")"
+          host=0.0.0.0
+          port=8080
+          threads=4
+          if [ "$#" -ge 1 ]; then host=$1; fi
+          if [ "$#" -ge 2 ]; then port=$2; fi
+          if [ "$#" -ge 3 ]; then threads=$3; fi
+          exec ./s.y.q-rwc "$host" "$port" "$threads"
+          RUN_SH
+          chmod 755 "$OUT/dist/run.sh"
+
+          cat > "$OUT/dist/BUILD-INFO.txt" <<BUILD_INFO
+          project=s.y.q-rwc
+          platform=linux/x86_64
+          libc=musl (static)
+          compiler=$(clang --version | sed -n '1p')
+          source=$SRC_LABEL
+          build_commit=$GITHUB_SHA
+          built_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          BUILD_INFO
+
+          TAR_NAME=s.y.q-rwc-linux-musl-x86_64.tar.gz
+          tar -czf "$OUT/dist/$TAR_NAME" -C "$OUT/dist" \
+            s.y.q-rwc resource run.sh BUILD-INFO.txt
+          ( cd "$OUT/dist" && sha256sum "$TAR_NAME" > "$TAR_NAME.sha256" )
+
+          if [ -n "$HOST_UID" ] && [ -n "$HOST_GID" ]; then
+            chown -R "$HOST_UID:$HOST_GID" "$OUT/dist" || true
+          fi
+
+          log "完成"
+          ls -lh "$OUT/dist"
+          BUILD_SCRIPT
+          chmod +x "$RUNNER_TEMP/ci/build.sh"
+
+      - name: 在 Alpine (musl) 容器内构建
+        env:
+          SOURCE_URL: ${{ github.event.inputs.source_url || '' }}
+          SOURCE_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            --platform linux/amd64 \
+            --volume "$GITHUB_WORKSPACE:/out" \
+            --volume "$RUNNER_TEMP/ci:/ci:ro" \
+            --env SOURCE_URL \
+            --env SOURCE_TOKEN \
+            --env GITHUB_REPOSITORY \
+            --env GITHUB_SHA \
+            --env "HOST_UID=$(id -u)" \
+            --env "HOST_GID=$(id -g)" \
+            --workdir /out \
+            alpine:3.22 \
+            /bin/sh -c 'apk add --no-cache bash >/dev/null && exec bash /ci/build.sh'
+
+      - name: 校验产物
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x dist/s.y.q-rwc
+          file dist/s.y.q-rwc | tee /tmp/file.txt
+          grep -q 'statically linked' /tmp/file.txt
+          if ldd dist/s.y.q-rwc 2>&1 | grep -q '=>'; then
+            echo "发现动态依赖:" >&2
+            ldd dist/s.y.q-rwc >&2
+            exit 1
+          fi
+          ( cd dist && sha256sum -c s.y.q-rwc-linux-musl-x86_64.tar.gz.sha256 )
+          tmp=$(mktemp -d)
+          tar -xzf dist/s.y.q-rwc-linux-musl-x86_64.tar.gz -C "$tmp"
+          test -f "$tmp/s.y.q-rwc"
+          test -f "$tmp/run.sh"
+          test -d "$tmp/resource"
+          rm -rf "$tmp"
+          echo "OK: 静态 musl 二进制，tar 根目录无嵌套"
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: s.y.q-rwc-linux-musl-x86_64
+          path: |
+            dist/s.y.q-rwc
+            dist/run.sh
+            dist/BUILD-INFO.txt
+            dist/resource
+            dist/s.y.q-rwc-linux-musl-x86_64.tar.gz
+            dist/s.y.q-rwc-linux-musl-x86_64.tar.gz.sha256
+          if-no-files-found: error

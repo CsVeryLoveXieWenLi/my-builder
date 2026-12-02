@@ -316,7 +316,7 @@ jobs:
 
           log "检查第三方库产物"
           for lib in \
-            "$PREFIX/zlib-ng/lib/libz.a" \
+            "$PREFIX/zlib-ng/lib/libz-ng.a" \
             "$PREFIX/libressl/lib/libssl.a" \
             "$PREFIX/libressl/lib/libtls.a" \
             "$PREFIX/libressl/lib/libcrypto.a" \
@@ -379,7 +379,7 @@ jobs:
               -lssl \
               -ltls \
               -lcrypto \
-              -lz \
+              -lz-ng \
               -lyyjson \
             -Wl,--end-group \
             -lpthread -lm -ldl -lrt

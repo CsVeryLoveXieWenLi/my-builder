@@ -280,7 +280,8 @@ jobs:
           i=0
           while IFS= read -r -d '' src; do
             i=$((i + 1))
-            clang++ -std=c++20 -O2 -fPIC -pthread -DASIO_NO_DEPRECATED \
+            clang++ -std=c++20 -O2 -fPIC -pthread -D_GNU_SOURCE -DASIO_NO_DEPRECATED \
+              -include errno.h \
               -I"$CORASIO/include" \
               -I"$CORASIO/external/asio-1.38.2/include" \
               -I"$CORASIO/external/llhttp-9.4.3/include" \
@@ -342,7 +343,7 @@ jobs:
           [ "${#APP_SRCS[@]}" -gt 0 ] || die "没有找到源文件"
 
           clang++ -std=c++20 -O3 -DNDEBUG -msse4.2 -fPIC -pthread \
-            -fvisibility=hidden -DASIO_NO_DEPRECATED \
+            -fvisibility=hidden -D_GNU_SOURCE -DASIO_NO_DEPRECATED \
             -I"$SRC/include" \
             -I"$SRC/src" \
             -I"$SRC/external/yyjson-0.13.0/include" \

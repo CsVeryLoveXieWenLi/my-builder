@@ -294,7 +294,8 @@ jobs:
           i=0
           for src in "$CORASIO/external/llhttp-9.4.3/src/"*.c; do
             i=$((i + 1))
-            clang -std=c99 -O2 -fPIC -c "$src" -o "$CORASIO/obj/llhttp-$i.o"
+            clang -std=c99 -O2 -fPIC -I"$CORASIO/external/llhttp-9.4.3/include" \
+              -c "$src" -o "$CORASIO/obj/llhttp-$i.o"
           done
           [ "$i" -gt 0 ] || die "llhttp 没有找到源文件"
           ar rcs "$PREFIX/corasio/lib/libllhttp.a" "$CORASIO/obj/"llhttp-*.o

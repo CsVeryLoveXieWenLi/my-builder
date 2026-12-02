@@ -314,6 +314,9 @@ jobs:
             -c "$SRC/external/yyjson-0.13.0/src/yyjson.c" -o "$PREFIX/yyjson/yyjson.o"
           ar rcs "$PREFIX/yyjson/lib/libyyjson.a" "$PREFIX/yyjson/yyjson.o"
 
+          # OpenCV 的 3rdparty target 名本身以 lib 开头，Unix 上 CMake 会再加一层 lib 前缀：
+          #   libjpeg-turbo -> liblibjpeg-turbo.a, libopenjp2 -> liblibopenjp2.a, ...
+          # 3rdparty 库统一安装在 lib/opencv4/3rdparty 下（OpenCVInstallLayout.cmake）。
           log "检查第三方库产物"
           for lib in \
             "$PREFIX/zlib-ng/lib/libz-ng.a" \
@@ -324,16 +327,20 @@ jobs:
             "$PREFIX/opencv/lib/libopencv_core.a" \
             "$PREFIX/opencv/lib/libopencv_imgproc.a" \
             "$PREFIX/opencv/lib/libopencv_imgcodecs.a" \
-            "$PREFIX/opencv/lib/libjpeg-turbo.a" \
-            "$PREFIX/opencv/lib/libopenjp2.a" \
-            "$PREFIX/opencv/lib/libspng.a" \
-            "$PREFIX/opencv/lib/libwebp.a" \
-            "$PREFIX/opencv/lib/libzlib.a" \
+            "$PREFIX/opencv/lib/opencv4/3rdparty/liblibjpeg-turbo.a" \
+            "$PREFIX/opencv/lib/opencv4/3rdparty/liblibopenjp2.a" \
+            "$PREFIX/opencv/lib/opencv4/3rdparty/liblibspng.a" \
+            "$PREFIX/opencv/lib/opencv4/3rdparty/liblibwebp.a" \
+            "$PREFIX/opencv/lib/opencv4/3rdparty/libzlib.a" \
             "$PREFIX/corasio/lib/libcorasio.a" \
             "$PREFIX/corasio/lib/libllhttp.a" \
             "$PREFIX/yyjson/lib/libyyjson.a"
           do
-            [ -f "$lib" ] || die "缺少静态库: $lib"
+            if [ ! -f "$lib" ]; then
+              printf '实际安装的静态库:\n'
+              find "$PREFIX" -type f -name '*.a' | sort
+              die "缺少静态库: $lib"
+            fi
           done
 
           log "编译 s.y.q-rwc"
@@ -345,6 +352,7 @@ jobs:
 
           clang++ -std=c++20 -O3 -DNDEBUG -msse4.2 -fPIC -pthread \
             -fvisibility=hidden -D_GNU_SOURCE -DASIO_NO_DEPRECATED \
+            -include algorithm -include cmath -include cstdio \
             -I"$SRC/include" \
             -I"$SRC/src" \
             -I"$SRC/external/yyjson-0.13.0/include" \
@@ -358,6 +366,7 @@ jobs:
             "${APP_SRCS[@]}" \
             -o "$OUT/dist/s.y.q-rwc" \
             -static -no-pie -s \
+            -L"$PREFIX/opencv/lib/opencv4/3rdparty" \
             -L"$PREFIX/opencv/lib" \
             -L"$PREFIX/ncnn/lib" \
             -L"$PREFIX/corasio/lib" \
@@ -368,10 +377,10 @@ jobs:
               -lopencv_imgcodecs \
               -lopencv_imgproc \
               -lopencv_core \
-              -ljpeg-turbo \
-              -lopenjp2 \
-              -lspng \
-              -lwebp \
+              -llibjpeg-turbo \
+              -llibopenjp2 \
+              -llibspng \
+              -llibwebp \
               -lzlib \
               -lncnn \
               -lcorasio \

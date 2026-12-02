@@ -393,6 +393,10 @@ jobs:
             -Wl,--end-group \
             -lpthread -lm -ldl -lrt
 
+          # 程序在静态初始化阶段就会加载 resource 下的 ncnn 模型，必须先放好。
+          [ -d "$SRC/assets/resource" ] || die "缺少 assets/resource"
+          cp -a "$SRC/assets/resource" "$OUT/dist/resource"
+
           log "冒烟测试（运行 3 秒；超时退出码 124/137 视为启动成功）"
           cd "$OUT/dist"
           set +e
@@ -405,8 +409,6 @@ jobs:
           fi
 
           log "打包（解压后直接在根目录，没有顶层文件夹）"
-          [ -d "$SRC/assets/resource" ] || die "缺少 assets/resource"
-          cp -a "$SRC/assets/resource" "$OUT/dist/resource"
 
           cat > "$OUT/dist/run.sh" <<'RUN_SH'
           #!/bin/sh

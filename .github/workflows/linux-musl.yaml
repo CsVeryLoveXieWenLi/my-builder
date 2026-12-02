@@ -365,7 +365,7 @@ jobs:
             -I"$PREFIX/robin-map/include" \
             "${APP_SRCS[@]}" \
             -o "$OUT/dist/s.y.q-rwc" \
-            -static -no-pie -s \
+            -static -s \
             -L"$PREFIX/opencv/lib/opencv4/3rdparty" \
             -L"$PREFIX/opencv/lib" \
             -L"$PREFIX/ncnn/lib" \
@@ -400,7 +400,7 @@ jobs:
           log "冒烟测试（运行 3 秒；超时退出码 124/137 视为启动成功）"
           cd "$OUT/dist"
           set +e
-          timeout -k 1s 3s ./s.y.q-rwc 127.0.0.1 18080 >/tmp/smoke.log 2>&1
+          timeout -k 1s 3s ./s.y.q-rwc 127.0.0.1 18080 4 >/tmp/smoke.log 2>&1
           rc=$?
           set -e
           if [ "$rc" -ne 124 ] && [ "$rc" -ne 137 ]; then
@@ -474,7 +474,7 @@ jobs:
           set -euo pipefail
           test -x dist/s.y.q-rwc
           file dist/s.y.q-rwc | tee /tmp/file.txt
-          grep -q 'statically linked' /tmp/file.txt
+          grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
           if ldd dist/s.y.q-rwc 2>&1 | grep -q '=>'; then
             echo "发现动态依赖:" >&2
             ldd dist/s.y.q-rwc >&2
